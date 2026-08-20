@@ -14,11 +14,6 @@
 
   const ADMIN_PASS  = "megaDJ";
   const BASE_URL    = 'https://monitoresgoinfo.vercel.app';
-
-  // ── JSONBIN (banco antigo) — usado só pelo botão de migração no admin. ──
-  // Depois de migrar os dados pro Turso, pode apagar essas 2 linhas com segurança.
-  const OLD_JSONBIN_KEY = "$2a$10$qY37rXO.8L8JMZomQ57.E.z0Hslr5vqWDtzh/V6YHzddGnz5o40ky";
-  const OLD_BIN_ID      = "69ec054a36566621a8eb97c0";
 </script>
 
 <link rel="preconnect" href="https://fonts.googleapis.com"/>
@@ -316,21 +311,6 @@ body{font-family:'DM Sans',sans-serif;background:var(--navy);color:var(--white);
       <button class="tab" onclick="setTab('monitores',this)">👤 Monitores</button>
       <button class="tab" onclick="setTab('confirmacoes',this)">✓ Confirmações</button>
       <button class="tab" onclick="setTab('graficos',this)">📊 Gráficos</button>
-      <button class="tab" onclick="setTab('migracao',this)">📦 Migração</button>
-    </div>
-
-    <!-- TAB MIGRAÇÃO -->
-    <div id="tab-migracao" style="display:none">
-      <div class="card">
-        <div class="card-title"><div class="card-title-left"><div class="dot"></div>Importar dados do JSONBin (antigo)</div></div>
-        <p style="color:var(--gray);font-size:.85rem;line-height:1.6;margin-bottom:16px">
-          Isso busca todos os grupos, monitores e confirmações que ainda estão no JSONBin antigo e insere no banco Turso atual.
-          Pode ser executado mais de uma vez sem risco de duplicar (registros já existentes são simplesmente ignorados).
-          Depois de confirmar que os dados estão certos aqui no painel, você pode apagar as linhas <code>OLD_JSONBIN_KEY</code>/<code>OLD_BIN_ID</code> do código.
-        </p>
-        <button class="btn btn-teal btn-full" onclick="migrateFromJsonBin()">📦 Importar dados do JSONBin agora</button>
-        <div id="migrateResult" style="margin-top:14px;font-size:.85rem;color:var(--gray);white-space:pre-line;line-height:1.6"></div>
-      </div>
     </div>
 
     <!-- TAB GRUPOS -->
@@ -528,8 +508,6 @@ let configured = (TURSO_URL !== 'COLE_AQUI_A_URL_DO_SEU_BANCO_TURSO' && TURSO_TO
 
 // ── TURSO (SQL via HTTP) ────────────────────────────────
 const TURSO_PIPELINE = `${TURSO_URL}/v2/pipeline`;
-const OLD_API = `https://api.jsonbin.io/v3/b/${OLD_BIN_ID}`;
-const OLD_HEADERS = {'Content-Type':'application/json','X-Master-Key':OLD_JSONBIN_KEY,'X-Access-Key':OLD_JSONBIN_KEY,'X-Bin-Meta':'false'};
 
 function tArg(v) {
   if (v === null || v === undefined || v === '') return {type:'null'};
@@ -1481,77 +1459,12 @@ function setTab(tab, el) {
   currentTab = tab;
   document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
   el.classList.add('active');
-  ['grupos','monitores','confirmacoes','graficos','migracao'].forEach(t => {
+  ['grupos','monitores','confirmacoes','graficos'].forEach(t => {
     document.getElementById('tab-'+t).style.display = t===tab ? 'block' : 'none';
   });
   if (tab==='monitores') renderMonitores();
   if (tab==='confirmacoes') renderConfirmacoes();
   if (tab==='graficos') renderGraficos();
-}
-
-// ── MIGRAÇÃO: JSONBin (antigo) → Turso (atual) ──────────
-// Roda inteiramente no navegador de quem clicar (precisa de internet real,
-// diferente do ambiente do Claude), busca os dados antigos com a chave
-// legada e insere no Turso usando INSERT OR IGNORE — ou seja, pode rodar
-// esse botão quantas vezes quiser que nunca duplica nada.
-async function migrateFromJsonBin() {
-  const out = document.getElementById('migrateResult');
-  if (!confirm('Importar todos os grupos, monitores e confirmações do JSONBin antigo para o Turso agora?')) return;
-  if (!configured) { out.textContent = '❌ Configure TURSO_URL e TURSO_TOKEN no topo do arquivo antes de migrar.'; return; }
-
-  out.textContent = 'Buscando dados do JSONBin antigo...';
-  try {
-    await ensureSchema();
-
-    const r = await fetch(OLD_API, {headers: OLD_HEADERS});
-    if (!r.ok) throw new Error(`HTTP ${r.status} ao buscar o JSONBin antigo`);
-    const data = await r.json();
-    const oldGroups        = Array.isArray(data.groups)        ? data.groups        : [];
-    const oldMonitors      = Array.isArray(data.monitors)      ? data.monitors      : [];
-    const oldConfirmations = Array.isArray(data.confirmations) ? data.confirmations : [];
-
-    let gOk=0, mOk=0, cOk=0, cSkip=0;
-
-    out.textContent = `Importando ${oldGroups.length} grupo(s)...`;
-    for (const g of oldGroups) {
-      const res = await tursoExec(
-        'INSERT OR IGNORE INTO groups (id,name,color,created_at) VALUES (?,?,?,?)',
-        [g.id, g.name, g.color, g.createdAt||null]
-      );
-      if (res.affectedRows) gOk++;
-    }
-
-    out.textContent = `Importando ${oldMonitors.length} monitor(es)...`;
-    for (const m of oldMonitors) {
-      const res = await tursoExec(
-        'INSERT OR IGNORE INTO monitors (id,name,group_id,token,created_at) VALUES (?,?,?,?,?)',
-        [m.id, m.name, m.groupId||null, m.token, m.createdAt||null]
-      );
-      if (res.affectedRows) mOk++;
-    }
-
-    out.textContent = `Importando ${oldConfirmations.length} confirmação(ões)...`;
-    for (const c of oldConfirmations) {
-      const res = await tursoExec(
-        `INSERT OR IGNORE INTO confirmations (id,monitor_id,name,group_id,group_name,group_color,date,time,slot,datetime)
-         VALUES (?,?,?,?,?,?,?,?,?,?)`,
-        [c.id, c.monitorId, c.name, c.groupId||null, c.groupName||null, c.groupColor||null, c.date, c.time, c.slot, c.datetime||null]
-      );
-      if (res.affectedRows) cOk++; else cSkip++;
-    }
-
-    out.textContent =
-      `✅ Importação concluída!\n` +
-      `Grupos: ${gOk} novo(s) de ${oldGroups.length}\n` +
-      `Monitores: ${mOk} novo(s) de ${oldMonitors.length}\n` +
-      `Confirmações: ${cOk} nova(s) de ${oldConfirmations.length} (${cSkip} já existiam)`;
-
-    await load();
-    renderAll();
-  } catch (e) {
-    console.error('Erro na migração:', e);
-    out.textContent = '❌ Erro na importação: ' + e.message;
-  }
 }
 
 // ── GRAFICOS ───────────────────────────────────────────
