@@ -6,10 +6,19 @@
 <title>GO Info! — Monitores</title>
 
 <script>
-  const JSONBIN_KEY = "$2a$10$qY37rXO.8L8JMZomQ57.E.z0Hslr5vqWDtzh/V6YHzddGnz5o40ky";
-  const BIN_ID      = "69ec054a36566621a8eb97c0";
+  // ── TURSO (banco de dados atual) ──
+  // Cole aqui a URL e o token do seu banco Turso (painel Turso → seu banco → "Connect").
+  // A URL deve começar com https:// (se copiar como libsql://, troque para https://).
+  const TURSO_URL   = "https://goinfo-monitores-theuz28.aws-us-east-1.turso.io";
+  const TURSO_TOKEN = "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCJ9.eyJhIjoicnciLCJpYXQiOjE3ODcxODU0MDEsImlkIjoiMDFhMDFjODgtNGQwMS03YWEzLTg0ZDgtNzljMzg4ODQ4ODU5Iiwia2lkIjoicEhDNl93NW9kU056YjFER2N6SUFKODZJaHVudGVYcXVVYkpGYkxOcUpnRSIsInJpZCI6IjAwZDA5NDFlLTgzNjctNDk2My1iNGNhLTJkNjFhODE5NDdiZiJ9.vLsnu9lmPdlzZfCzkM23zxv7Rs3KyUOVWJAWFv5hzzTKuDedyo_W73vCzkVW4sM9s5tOHAjVbcY3pI7QlOMqBQ";
+
   const ADMIN_PASS  = "megaDJ";
   const BASE_URL    = 'https://monitoresgoinfo.vercel.app';
+
+  // ── JSONBIN (banco antigo) — usado só pelo botão de migração no admin. ──
+  // Depois de migrar os dados pro Turso, pode apagar essas 2 linhas com segurança.
+  const OLD_JSONBIN_KEY = "$2a$10$qY37rXO.8L8JMZomQ57.E.z0Hslr5vqWDtzh/V6YHzddGnz5o40ky";
+  const OLD_BIN_ID      = "69ec054a36566621a8eb97c0";
 </script>
 
 <link rel="preconnect" href="https://fonts.googleapis.com"/>
@@ -307,6 +316,21 @@ body{font-family:'DM Sans',sans-serif;background:var(--navy);color:var(--white);
       <button class="tab" onclick="setTab('monitores',this)">👤 Monitores</button>
       <button class="tab" onclick="setTab('confirmacoes',this)">✓ Confirmações</button>
       <button class="tab" onclick="setTab('graficos',this)">📊 Gráficos</button>
+      <button class="tab" onclick="setTab('migracao',this)">📦 Migração</button>
+    </div>
+
+    <!-- TAB MIGRAÇÃO -->
+    <div id="tab-migracao" style="display:none">
+      <div class="card">
+        <div class="card-title"><div class="card-title-left"><div class="dot"></div>Importar dados do JSONBin (antigo)</div></div>
+        <p style="color:var(--gray);font-size:.85rem;line-height:1.6;margin-bottom:16px">
+          Isso busca todos os grupos, monitores e confirmações que ainda estão no JSONBin antigo e insere no banco Turso atual.
+          Pode ser executado mais de uma vez sem risco de duplicar (registros já existentes são simplesmente ignorados).
+          Depois de confirmar que os dados estão certos aqui no painel, você pode apagar as linhas <code>OLD_JSONBIN_KEY</code>/<code>OLD_BIN_ID</code> do código.
+        </p>
+        <button class="btn btn-teal btn-full" onclick="migrateFromJsonBin()">📦 Importar dados do JSONBin agora</button>
+        <div id="migrateResult" style="margin-top:14px;font-size:.85rem;color:var(--gray);white-space:pre-line;line-height:1.6"></div>
+      </div>
     </div>
 
     <!-- TAB GRUPOS -->
@@ -500,36 +524,130 @@ let confirmations = [];
 let currentTab = 'grupos';
 let editingGroupId = null;
 let editingMonitorId = null;
-let configured = (JSONBIN_KEY !== 'SEU_API_KEY_AQUI' && BIN_ID !== 'SEU_BIN_ID_AQUI');
+let configured = (TURSO_URL !== 'COLE_AQUI_A_URL_DO_SEU_BANCO_TURSO' && TURSO_TOKEN !== 'COLE_AQUI_O_TOKEN_DO_SEU_BANCO_TURSO');
 
-// ── JSONBIN ────────────────────────────────────────────
-const API = `https://api.jsonbin.io/v3/b/${BIN_ID}`;
-const HEADERS = {'Content-Type':'application/json','X-Master-Key':JSONBIN_KEY,'X-Access-Key':JSONBIN_KEY,'X-Bin-Meta':'false'};
+// ── TURSO (SQL via HTTP) ────────────────────────────────
+const TURSO_PIPELINE = `${TURSO_URL}/v2/pipeline`;
+const OLD_API = `https://api.jsonbin.io/v3/b/${OLD_BIN_ID}`;
+const OLD_HEADERS = {'Content-Type':'application/json','X-Master-Key':OLD_JSONBIN_KEY,'X-Access-Key':OLD_JSONBIN_KEY,'X-Bin-Meta':'false'};
+
+function tArg(v) {
+  if (v === null || v === undefined || v === '') return {type:'null'};
+  if (typeof v === 'number') return Number.isInteger(v) ? {type:'integer', value:String(v)} : {type:'float', value:v};
+  return {type:'text', value:String(v)};
+}
+function tVal(cell) {
+  if (!cell || cell.type === 'null') return null;
+  if (cell.type === 'integer') return parseInt(cell.value, 10);
+  if (cell.type === 'float') return parseFloat(cell.value);
+  return cell.value;
+}
+function rowToObj(cols, row) {
+  const obj = {};
+  cols.forEach((c,i) => obj[c.name] = tVal(row[i]));
+  return obj;
+}
+
+// Envia uma ou mais instruções SQL numa única viagem de rede (pipeline).
+// Cada item: {sql, args?:[]}
+async function tursoRequest(statements) {
+  const requests = statements.map(s => ({
+    type: 'execute',
+    stmt: { sql: s.sql, args: (s.args||[]).map(tArg) }
+  }));
+  requests.push({type:'close'});
+
+  const res = await fetch(TURSO_PIPELINE, {
+    method:'POST',
+    headers: {'Content-Type':'application/json','Authorization':`Bearer ${TURSO_TOKEN}`},
+    body: JSON.stringify({requests})
+  });
+  if (!res.ok) {
+    const txt = await res.text().catch(()=> '');
+    throw new Error(`HTTP ${res.status} ${txt}`.trim());
+  }
+  const data = await res.json();
+  const out = [];
+  for (const r of data.results) {
+    if (r.type === 'error') {
+      const err = new Error((r.error && r.error.message) || 'Erro no Turso');
+      err.tursoError = r.error;
+      throw err;
+    }
+    if (r.response && r.response.type === 'execute') {
+      const result = r.response.result || {};
+      const cols = result.cols || [];
+      const rows = (result.rows||[]).map(row => rowToObj(cols,row));
+      out.push({ rows, affectedRows: result.affected_row_count||0, lastInsertRowid: result.last_insert_rowid });
+    }
+  }
+  return out;
+}
+
+// Atalho pra uma única instrução SQL
+async function tursoExec(sql, args=[]) {
+  const results = await tursoRequest([{sql, args}]);
+  return results[0];
+}
+
+function isUniqueViolation(e, hint) {
+  const msg = (e && e.message) || '';
+  return msg.includes('UNIQUE constraint failed') && (!hint || msg.includes(hint));
+}
+
+let schemaReady = false;
+async function ensureSchema() {
+  if (schemaReady) return;
+  await tursoRequest([
+    {sql:`CREATE TABLE IF NOT EXISTS groups (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL UNIQUE,
+      color TEXT NOT NULL,
+      created_at TEXT
+    )`},
+    {sql:`CREATE TABLE IF NOT EXISTS monitors (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL UNIQUE,
+      group_id TEXT,
+      token TEXT NOT NULL UNIQUE,
+      created_at TEXT
+    )`},
+    {sql:`CREATE TABLE IF NOT EXISTS confirmations (
+      id TEXT PRIMARY KEY,
+      monitor_id TEXT NOT NULL,
+      name TEXT,
+      group_id TEXT,
+      group_name TEXT,
+      group_color TEXT,
+      date TEXT NOT NULL,
+      time TEXT NOT NULL,
+      slot TEXT NOT NULL,
+      datetime TEXT,
+      UNIQUE(monitor_id, slot)
+    )`}
+  ]);
+  schemaReady = true;
+}
+
+function mapGroupRow(r)   { return {id:r.id, name:r.name, color:r.color, createdAt:r.created_at}; }
+function mapMonitorRow(r) { return {id:r.id, name:r.name, groupId:r.group_id||'', token:r.token, createdAt:r.created_at}; }
+function mapConfirmRow(r) { return {id:r.id, monitorId:r.monitor_id, name:r.name, groupId:r.group_id||'', groupName:r.group_name||'', groupColor:r.group_color||'', date:r.date, time:r.time, slot:r.slot, datetime:r.datetime}; }
 
 let lastLoadFailed = false;
 
 async function load() {
   if (!configured) { hideLoading(); lastLoadFailed = false; checkToken(); return; }
   try {
-    const ctrl = new AbortController();
-    const timeoutId = setTimeout(() => ctrl.abort(), 12000);
-    const r = await fetch(API, {headers: HEADERS, signal: ctrl.signal});
-    clearTimeout(timeoutId);
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    const data = await r.json();
-
-    // aceita qualquer estrutura inicial e extrai o que conhece
-    groups        = Array.isArray(data.groups)        ? data.groups        : [];
-    monitors      = Array.isArray(data.monitors)      ? data.monitors      : [];
-    confirmations = Array.isArray(data.confirmations) ? data.confirmations : [];
+    await ensureSchema();
+    const results = await tursoRequest([
+      {sql:'SELECT * FROM groups ORDER BY created_at'},
+      {sql:'SELECT * FROM monitors ORDER BY created_at'},
+      {sql:'SELECT * FROM confirmations ORDER BY id DESC'}
+    ]);
+    groups        = results[0].rows.map(mapGroupRow);
+    monitors      = results[1].rows.map(mapMonitorRow);
+    confirmations = results[2].rows.map(mapConfirmRow);
     lastLoadFailed = false;
-
-    // se o bin estava com estrutura errada, corrige automaticamente
-    const hasWrongStructure = !data.hasOwnProperty('groups') || !data.hasOwnProperty('monitors');
-    if (hasWrongStructure) {
-      console.log('Estrutura do bin corrigida automaticamente.');
-      await save();
-    }
   } catch(e) {
     console.error('Erro ao carregar dados:', e);
     lastLoadFailed = true;
@@ -638,78 +756,32 @@ class AlreadyConfirmedError extends Error {
   constructor(existing) { super('Já confirmado neste turno.'); this.existing = existing; }
 }
 
-// ── GRAVAÇÃO SEGURA (evita sobrescrever dados de outras pessoas) ──
-// Sempre busca o estado mais recente do servidor, aplica só a mudança
-// pedida (via mutator) em cima dele, e grava de volta. Isso resolve o
-// problema de registros "sumindo": antes, cada gravação usava os dados
-// carregados quando a página abriu, então se duas pessoas confirmassem
-// presença (ou o admin editasse algo) quase ao mesmo tempo, a segunda
-// gravação apagava a mudança da primeira sem perceber.
-async function syncAndSave(mutator) {
-  if (!configured) { return mutator(); }
+// ── GRAVAÇÃO ─────────────────────────────────────────────
+// Com o Turso, cada ação grava só a linha que mudou (INSERT/UPDATE/DELETE)
+// em vez de reescrever um arquivo inteiro — por isso não existe mais risco
+// de uma gravação apagar a mudança de outra pessoa. Depois de escrever,
+// recarrega tudo do banco pra garantir que a tela mostra o estado real.
+async function runWrite(fn) {
   showToast('Salvando...', 'info');
-
-  let fresh;
   try {
-    const r1 = await fetch(API, {headers: HEADERS});
-    if (!r1.ok) throw new Error(`HTTP ${r1.status}`);
-    fresh = await r1.json();
-  } catch (e) {
-    console.error('Erro ao buscar dados atuais antes de salvar:', e);
-    showToast('Erro ao salvar! Verifique sua conexão e tente novamente.', 'error');
-    throw e;
-  }
-
-  groups        = Array.isArray(fresh.groups)        ? fresh.groups        : [];
-  monitors      = Array.isArray(fresh.monitors)      ? fresh.monitors      : [];
-  confirmations = Array.isArray(fresh.confirmations) ? fresh.confirmations : [];
-  lastLoadFailed = false;
-
-  let result;
-  try {
-    result = mutator();
+    await fn();
   } catch (e) {
     hideToast();
-    throw e; // erro de validação (ex: nome duplicado) — não grava nada
+    throw e; // erro de validação (ex: nome duplicado) — não recarrega
   }
-
   try {
-    const r2 = await fetch(API, {
-      method: 'PUT', headers: HEADERS,
-      body: JSON.stringify({groups, monitors, confirmations})
-    });
-    if (!r2.ok) throw new Error(`HTTP ${r2.status}`);
+    await load();
     showToast('Salvo com sucesso!', 'success');
   } catch (e) {
     console.error('Erro ao salvar:', e);
     showToast('Erro ao salvar! Tente novamente.', 'error');
     throw e;
   }
-
-  return result;
 }
 
 function hideToast() {
   const t = document.getElementById('toast');
   if (t) { clearTimeout(t._hide); t.style.opacity = '0'; }
-}
-
-// save() legado, mantido só como fallback simples caso algo ainda chame diretamente
-async function save() {
-  if (!configured) return;
-  showToast('Salvando...', 'info');
-  try {
-    const r = await fetch(API, {
-      method: 'PUT',
-      headers: HEADERS,
-      body: JSON.stringify({groups, monitors, confirmations})
-    });
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    showToast('Salvo com sucesso!', 'success');
-  } catch(e) {
-    console.error('Erro ao salvar:', e);
-    showToast('Erro ao salvar! Tente novamente.', 'error');
-  }
 }
 
 function showToast(msg, type) {
@@ -897,42 +969,51 @@ function renderConfirmConnectionError() {
     <button class="btn btn-ghost btn-full" style="margin-top:10px" onclick="goHome()">🏠 Voltar ao início</button>`;
 }
 
-// Registra a presença: sempre busca os dados mais recentes do servidor
-// antes de gravar, para não sobrescrever confirmações feitas por outras
-// pessoas nesse meio-tempo (essa era a causa de registros "sumirem").
+// Registra a presença gravando uma linha nova diretamente no Turso.
+// A restrição UNIQUE(monitor_id, slot) da tabela garante, no próprio banco,
+// que não é possível existir duas confirmações do mesmo monitor no mesmo
+// turno — mesmo que dois toques cheguem quase juntos, só o primeiro é
+// aceito e o segundo recebe um erro de violação, sem qualquer corrida.
 async function registerAttendance(monitorId) {
+  const slot = getCurrentSlot();
   let entry;
   try {
-    entry = await syncAndSave(() => {
-      const freshMonitor = monitors.find(m => m.id === monitorId);
-      if (!freshMonitor) throw new ValidationError('Monitor não encontrado.');
+    const mRes = await tursoExec('SELECT * FROM monitors WHERE id=?', [monitorId]);
+    const freshMonitor = mRes.rows[0] ? mapMonitorRow(mRes.rows[0]) : null;
+    if (!freshMonitor) throw new ValidationError('Monitor não encontrado.');
 
-      const slot = getCurrentSlot();
-      const already = confirmations.find(c => c.monitorId === freshMonitor.id && c.slot === slot);
-      if (already) throw new AlreadyConfirmedError(already);
+    let groupRow = null;
+    if (freshMonitor.groupId) {
+      const gRes = await tursoExec('SELECT * FROM groups WHERE id=?', [freshMonitor.groupId]);
+      groupRow = gRes.rows[0] ? mapGroupRow(gRes.rows[0]) : null;
+    }
 
-      const now = nowSP();
-      const dateStr = now.toLocaleDateString('pt-BR',{day:'2-digit',month:'2-digit',year:'numeric'});
-      const timeStr = now.toLocaleTimeString('pt-BR',{hour:'2-digit',minute:'2-digit'});
-      const group = groups.find(g => g.id === freshMonitor.groupId);
+    const now = nowSP();
+    entry = {
+      id: Date.now().toString(),
+      monitorId: freshMonitor.id,
+      name: freshMonitor.name,
+      groupId: groupRow ? groupRow.id : '',
+      groupName: groupRow ? groupRow.name : '',
+      groupColor: groupRow ? groupRow.color : '',
+      date: now.toLocaleDateString('pt-BR',{day:'2-digit',month:'2-digit',year:'numeric'}),
+      time: now.toLocaleTimeString('pt-BR',{hour:'2-digit',minute:'2-digit'}),
+      slot,
+      datetime: now.toLocaleString('pt-BR',{day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit'})
+    };
 
-      const newEntry = {
-        id: Date.now().toString(),
-        monitorId: freshMonitor.id,
-        name: freshMonitor.name,
-        groupId: freshMonitor.groupId||'',
-        groupName: group ? group.name : '',
-        groupColor: group ? group.color : '',
-        date: dateStr,
-        time: timeStr,
-        slot,
-        datetime: now.toLocaleString('pt-BR',{day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit'})
-      };
-      confirmations = [newEntry, ...confirmations];
-      return newEntry;
-    });
+    await tursoExec(
+      `INSERT INTO confirmations (id,monitor_id,name,group_id,group_name,group_color,date,time,slot,datetime)
+       VALUES (?,?,?,?,?,?,?,?,?,?)`,
+      [entry.id, entry.monitorId, entry.name, entry.groupId, entry.groupName, entry.groupColor, entry.date, entry.time, entry.slot, entry.datetime]
+    );
   } catch (e) {
-    if (e instanceof AlreadyConfirmedError) { renderCooldownScreen(monitorId, e.existing); return; }
+    if (isUniqueViolation(e, 'confirmations')) {
+      const already = await tursoExec('SELECT * FROM confirmations WHERE monitor_id=? AND slot=?', [monitorId, slot]);
+      const existing = already.rows[0] ? mapConfirmRow(already.rows[0]) : null;
+      renderCooldownScreen(monitorId, existing);
+      return;
+    }
     if (e instanceof ValidationError) {
       document.getElementById('confirmWrap').innerHTML = `
         <div class="confirm-icon">❌</div>
@@ -941,10 +1022,12 @@ async function registerAttendance(monitorId) {
         <button class="btn btn-ghost btn-full" style="margin-top:20px" onclick="goHome()">🏠 Voltar ao início</button>`;
       return;
     }
+    console.error('Erro ao confirmar presença:', e);
     renderConfirmConnectionError();
     return;
   }
 
+  confirmations = [entry, ...confirmations];
   const monitor = monitors.find(m => m.id === monitorId);
   const group = groups.find(g => g.id === entry.groupId);
   const groupBadge = group
@@ -1192,24 +1275,19 @@ async function addGroup() {
   if (!name) { errEl.textContent='⚠ Informe o nome do grupo.'; errEl.classList.add('show'); return; }
 
   try {
-    await syncAndSave(() => {
-      const dup = groups.find(g => g.name.toLowerCase()===name.toLowerCase() && g.id!==wasEditing);
-      if (dup) throw new ValidationError('⚠ Já existe um grupo com esse nome.');
-
+    await runWrite(async () => {
       if (wasEditing) {
-        const g = groups.find(g => g.id === wasEditing);
-        if (g) {
-          g.name = name;
-          g.color = color;
-          // propaga o nome/cor atualizados para confirmações já registradas
-          confirmations.forEach(c => { if (c.groupId === g.id) { c.groupName = g.name; c.groupColor = g.color; } });
-        }
+        await tursoExec('UPDATE groups SET name=?, color=? WHERE id=?', [name, color, wasEditing]);
+        await tursoExec('UPDATE confirmations SET group_name=?, group_color=? WHERE group_id=?', [name, color, wasEditing]);
       } else {
-        groups.push({id:Date.now().toString(), name, color, createdAt:nowSP().toLocaleDateString('pt-BR',{day:'2-digit',month:'2-digit',year:'numeric'})});
+        const id = Date.now().toString();
+        const createdAt = nowSP().toLocaleDateString('pt-BR',{day:'2-digit',month:'2-digit',year:'numeric'});
+        await tursoExec('INSERT INTO groups (id,name,color,created_at) VALUES (?,?,?,?)', [id,name,color,createdAt]);
       }
     });
   } catch (e) {
-    if (e instanceof ValidationError) { errEl.textContent = e.message; errEl.classList.add('show'); }
+    if (isUniqueViolation(e,'groups.name')) { errEl.textContent='⚠ Já existe um grupo com esse nome.'; errEl.classList.add('show'); }
+    else if (e instanceof ValidationError) { errEl.textContent = e.message; errEl.classList.add('show'); }
     renderAll();
     return;
   }
@@ -1248,9 +1326,10 @@ function cancelEditGroup() {
 async function deleteGroup(id) {
   if (!confirm('Excluir este grupo? Os monitores do grupo ficarão sem grupo, mas não serão excluídos.')) return;
   try {
-    await syncAndSave(() => {
-      groups = groups.filter(g => g.id!==id);
-      monitors = monitors.map(m => m.groupId===id ? {...m, groupId:''} : m);
+    await runWrite(async () => {
+      await tursoExec('UPDATE monitors SET group_id=NULL WHERE group_id=?', [id]);
+      await tursoExec('UPDATE confirmations SET group_id=NULL, group_name=NULL, group_color=NULL WHERE group_id=?', [id]);
+      await tursoExec('DELETE FROM groups WHERE id=?', [id]);
     });
   } catch (e) { renderAll(); return; }
   renderAll();
@@ -1258,43 +1337,31 @@ async function deleteGroup(id) {
 
 async function addMonitor() {
   const name = document.getElementById('newMonitorName').value.trim();
-  const groupId = document.getElementById('newMonitorGroup').value;
+  const groupId = document.getElementById('newMonitorGroup').value || null;
   const wasEditing = editingMonitorId;
   const errEl = document.getElementById('monitorError');
   errEl.classList.remove('show');
   if (!name) { errEl.textContent='⚠ Informe o nome do monitor.'; errEl.classList.add('show'); return; }
 
   try {
-    await syncAndSave(() => {
-      const dup = monitors.find(m => m.name.toLowerCase()===name.toLowerCase() && m.id!==wasEditing);
-      if (dup) throw new ValidationError('⚠ Já existe um monitor com esse nome.');
-
+    await runWrite(async () => {
       if (wasEditing) {
-        const m = monitors.find(m => m.id === wasEditing);
-        if (m) {
-          m.name = name;
-          m.groupId = groupId;
-          // propaga nome/grupo atualizados para confirmações já registradas
-          const g = groups.find(g => g.id === groupId);
-          confirmations.forEach(c => {
-            if (c.monitorId === m.id) {
-              c.name = m.name;
-              c.groupId = groupId;
-              c.groupName = g ? g.name : '';
-              c.groupColor = g ? g.color : '';
-            }
-          });
-        }
+        await tursoExec('UPDATE monitors SET name=?, group_id=? WHERE id=?', [name, groupId, wasEditing]);
+        const g = groups.find(g => g.id === groupId);
+        await tursoExec(
+          'UPDATE confirmations SET name=?, group_id=?, group_name=?, group_color=? WHERE monitor_id=?',
+          [name, groupId, g ? g.name : null, g ? g.color : null, wasEditing]
+        );
       } else {
-        monitors.push({
-          id:Date.now().toString(), name, groupId,
-          token:generateToken(),
-          createdAt:nowSP().toLocaleDateString('pt-BR',{day:'2-digit',month:'2-digit',year:'numeric'})
-        });
+        const id = Date.now().toString();
+        const token = generateToken();
+        const createdAt = nowSP().toLocaleDateString('pt-BR',{day:'2-digit',month:'2-digit',year:'numeric'});
+        await tursoExec('INSERT INTO monitors (id,name,group_id,token,created_at) VALUES (?,?,?,?,?)', [id,name,groupId,token,createdAt]);
       }
     });
   } catch (e) {
-    if (e instanceof ValidationError) { errEl.textContent = e.message; errEl.classList.add('show'); }
+    if (isUniqueViolation(e,'monitors.name')) { errEl.textContent='⚠ Já existe um monitor com esse nome.'; errEl.classList.add('show'); }
+    else if (e instanceof ValidationError) { errEl.textContent = e.message; errEl.classList.add('show'); }
     renderAll();
     return;
   }
@@ -1331,8 +1398,8 @@ function cancelEditMonitor() {
 async function deleteMonitor(id) {
   if (!confirm('Excluir este monitor? O histórico de confirmações dele será mantido.')) return;
   try {
-    await syncAndSave(() => {
-      monitors = monitors.filter(m => m.id!==id);
+    await runWrite(async () => {
+      await tursoExec('DELETE FROM monitors WHERE id=?', [id]);
     });
   } catch (e) { renderAll(); return; }
   renderAll();
@@ -1341,8 +1408,8 @@ async function deleteMonitor(id) {
 async function deleteConfirm(id) {
   if (!confirm('Remover esta confirmação de presença? Esta ação não pode ser desfeita.')) return;
   try {
-    await syncAndSave(() => {
-      confirmations = confirmations.filter(c => c.id!==id);
+    await runWrite(async () => {
+      await tursoExec('DELETE FROM confirmations WHERE id=?', [id]);
     });
   } catch (e) { renderAll(); return; }
   renderAll();
@@ -1414,12 +1481,77 @@ function setTab(tab, el) {
   currentTab = tab;
   document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
   el.classList.add('active');
-  ['grupos','monitores','confirmacoes','graficos'].forEach(t => {
+  ['grupos','monitores','confirmacoes','graficos','migracao'].forEach(t => {
     document.getElementById('tab-'+t).style.display = t===tab ? 'block' : 'none';
   });
   if (tab==='monitores') renderMonitores();
   if (tab==='confirmacoes') renderConfirmacoes();
   if (tab==='graficos') renderGraficos();
+}
+
+// ── MIGRAÇÃO: JSONBin (antigo) → Turso (atual) ──────────
+// Roda inteiramente no navegador de quem clicar (precisa de internet real,
+// diferente do ambiente do Claude), busca os dados antigos com a chave
+// legada e insere no Turso usando INSERT OR IGNORE — ou seja, pode rodar
+// esse botão quantas vezes quiser que nunca duplica nada.
+async function migrateFromJsonBin() {
+  const out = document.getElementById('migrateResult');
+  if (!confirm('Importar todos os grupos, monitores e confirmações do JSONBin antigo para o Turso agora?')) return;
+  if (!configured) { out.textContent = '❌ Configure TURSO_URL e TURSO_TOKEN no topo do arquivo antes de migrar.'; return; }
+
+  out.textContent = 'Buscando dados do JSONBin antigo...';
+  try {
+    await ensureSchema();
+
+    const r = await fetch(OLD_API, {headers: OLD_HEADERS});
+    if (!r.ok) throw new Error(`HTTP ${r.status} ao buscar o JSONBin antigo`);
+    const data = await r.json();
+    const oldGroups        = Array.isArray(data.groups)        ? data.groups        : [];
+    const oldMonitors      = Array.isArray(data.monitors)      ? data.monitors      : [];
+    const oldConfirmations = Array.isArray(data.confirmations) ? data.confirmations : [];
+
+    let gOk=0, mOk=0, cOk=0, cSkip=0;
+
+    out.textContent = `Importando ${oldGroups.length} grupo(s)...`;
+    for (const g of oldGroups) {
+      const res = await tursoExec(
+        'INSERT OR IGNORE INTO groups (id,name,color,created_at) VALUES (?,?,?,?)',
+        [g.id, g.name, g.color, g.createdAt||null]
+      );
+      if (res.affectedRows) gOk++;
+    }
+
+    out.textContent = `Importando ${oldMonitors.length} monitor(es)...`;
+    for (const m of oldMonitors) {
+      const res = await tursoExec(
+        'INSERT OR IGNORE INTO monitors (id,name,group_id,token,created_at) VALUES (?,?,?,?,?)',
+        [m.id, m.name, m.groupId||null, m.token, m.createdAt||null]
+      );
+      if (res.affectedRows) mOk++;
+    }
+
+    out.textContent = `Importando ${oldConfirmations.length} confirmação(ões)...`;
+    for (const c of oldConfirmations) {
+      const res = await tursoExec(
+        `INSERT OR IGNORE INTO confirmations (id,monitor_id,name,group_id,group_name,group_color,date,time,slot,datetime)
+         VALUES (?,?,?,?,?,?,?,?,?,?)`,
+        [c.id, c.monitorId, c.name, c.groupId||null, c.groupName||null, c.groupColor||null, c.date, c.time, c.slot, c.datetime||null]
+      );
+      if (res.affectedRows) cOk++; else cSkip++;
+    }
+
+    out.textContent =
+      `✅ Importação concluída!\n` +
+      `Grupos: ${gOk} novo(s) de ${oldGroups.length}\n` +
+      `Monitores: ${mOk} novo(s) de ${oldMonitors.length}\n` +
+      `Confirmações: ${cOk} nova(s) de ${oldConfirmations.length} (${cSkip} já existiam)`;
+
+    await load();
+    renderAll();
+  } catch (e) {
+    console.error('Erro na migração:', e);
+    out.textContent = '❌ Erro na importação: ' + e.message;
+  }
 }
 
 // ── GRAFICOS ───────────────────────────────────────────
